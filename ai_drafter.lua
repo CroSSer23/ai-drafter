@@ -1,5 +1,5 @@
-local VERSION = 1
-local RELEASE = "0.1"
+local VERSION = 2
+local RELEASE = "0.2"
 --[[
      ~ qLocalization
      ~ automatic localization wrapper for Lua menu interfaces
@@ -357,6 +357,8 @@ local localization = qLocalization.new({
 		rb_vs_mate = "%s already has %s, the aura does not stack", rb_vs_out = "replaces %s",
 		rb_core = "core for the hero", rb_defer = "Delay", rb_samples = "similar purchases",
 		rb_wait = "Thinking",
+		rb_event = "Event mode: advice is off, it is made for normal Dota",
+		rb_turbo = "Turbo: item times are for normal games, yours come sooner",
 		rb_missing = "No model file for this rank",
 		rb_server_missing = "Add server.txt to the ai_drafter folder",
 		rb_server_down = "Advice server does not answer, trying again soon",
@@ -517,6 +519,8 @@ local localization = qLocalization.new({
 		rb_vs_mate = "у %s уже есть %s, аура не складывается", rb_vs_out = "вместо %s",
 		rb_core = "основа героя", rb_defer = "Отложить", rb_samples = "похожих покупок",
 		rb_wait = "Считаю",
+		rb_event = "Ивент: советы выключены, они для обычной Доты",
+		rb_turbo = "Турбо: время предметов для обычной игры, у тебя будет раньше",
 		rb_missing = "Нет файла модели для этого ранга",
 		rb_server_missing = "Положи server.txt в папку ai_drafter",
 		rb_server_down = "Сервер не отвечает, скоро попробую снова",
@@ -708,6 +712,10 @@ local K = {
 	COUNTERS = 3,
 	COUNTER_FLOOR = 25,
 	LANE = { [1] = 1, [2] = 3, [4] = 2, [8] = 4, [16] = 5 },
+	EVENT = { [7] = true, [9] = true, [19] = true, [24] = true }, TURBO = 23,
+	PLACE = {
+		{ 36, 33, 26, 4, 1 }, { 38, 33, 23, 5, 1 }, { 24, 30, 37, 7, 1 }, { 1, 2, 7, 42, 49 }, { 1, 2, 7, 42, 48 },
+	},
 	SIDES = { 0, 1, 1, 1, 1, 2, 2, 2, 2, 2 },
 	BOOTS = { travel_boots = true, travel_boots_2 = true, guardian_greaves = true, boots_of_bearing = true },
 	FREE = {
@@ -1343,11 +1351,17 @@ local function set_pace(rank, input, rows)
 	end
 end
 
-local function early_items(times, owned)
+local function early_items(times, owned, set)
 	local items, big, out, shoes = state.items, {}, {}, nil
 	for _, id in ipairs(items.major) do big[items.key[id]] = true end
+	for key in pairs(K.BOOTS) do if owned[key] then shoes = key end end
+	for key in pairs(K.WALK) do if owned[key] then shoes = key end end
+	for _, row in ipairs(shoes and {} or set) do
+		for key in pairs(K.WALK) do if contains(row.key, key) then shoes = key end end
+	end
+	local fixed = shoes ~= nil
 	for key, t in pairs(times) do
-		if K.WALK[key] and (not shoes or t.share > times[shoes].share or t.share == times[shoes].share and key < shoes) then shoes = key end
+		if K.WALK[key] and not fixed and (not shoes or t.share > times[shoes].share or t.share == times[shoes].share and key < shoes) then shoes = key end
 	end
 	for key, t in pairs(times) do
 		if not big[key] and not K.FREE[key] and t.share >= K.EARLY_SHARE and t.at <= K.EARLY_LAST and (not K.WALK[key] or key == shoes) then
@@ -2074,7 +2088,6 @@ local function think(model, input)
 		end
 	end
 	view.first = state.kit or view.first
-	view.early = early_items(times, owned)
 	if state.taste ~= taste then state.taste, state.variant, state.pins = taste, 1, {} end
 	local function rows_of(set, route)
 		local planned, rows = {}, {}
@@ -2128,6 +2141,7 @@ local function think(model, input)
 	net.settle(model, input, view, rows_of, times, late, chosen, drawn)
 	if not view.builds[state.variant] then state.variant = 1 end
 	view.set = view.builds[state.variant] or view.builds[1]
+	view.early = early_items(times, owned, view.set)
 	for _, rows in ipairs(view.builds) do set_pace(model.rank, input, rows) end
 	for _, id in ipairs(sorted(major)) do
 		local key = items.key[id]
@@ -2344,9 +2358,10 @@ function remote.ready()
 end
 
 function remote.status()
-	if not remote.url or not ui.server:Get() then return nil end
-	if remote.problem then return remote.problem ~= state.problem and L(remote.problem) or nil end
-	if not remote.last then return nil end
+	local turbo = net.mode() == K.TURBO and L("rb_turbo") or nil
+	if not remote.url or not ui.server:Get() then return turbo end
+	if remote.problem then return remote.problem ~= state.problem and L(remote.problem) or turbo end
+	if turbo or not remote.last then return turbo end
 	local ago = math.floor(os.clock() - remote.last)
 	return ago < 60 and string.format(L("rb_server_sec"), ago) or string.format(L("rb_server_min"), ago // 60)
 end
@@ -2568,6 +2583,39 @@ local function glance()
 	end
 end
 
+function net.mode()
+	return GameRules.GetGameMode and GameRules.GetGameMode() or 0
+end
+
+function net.seat(players, golds, time)
+	local late, key = time >= 300, {}
+	for i = 1, 5 do key[i] = players[i].hero .. ":" .. (players[i].flags or 0) end
+	key = table.concat(key, " ") .. tostring(late)
+	if obs.seat_key == key then return obs.seat end
+	local book, used, best, mine = net.book() or { share = {} }, {}, -math.huge, 0
+	local function try(i, sum, first)
+		if i > 5 then
+			if sum > best then best, mine = sum, first end
+			return
+		end
+		local p, place = players[i], 1
+		for j = 1, 5 do if (golds[j] or 0) > (golds[i] or 0) then place = place + 1 end end
+		local lane, share = K.LANE[p.flags], book.share[p.hero]
+		for pos = 1, 5 do
+			if not used[pos] then
+				local odds = lane and (lane == pos and 1 or 1e-6) or math.max(share and share[pos] or 0.2, 0.003)
+				if late then odds = odds * K.PLACE[pos][place] end
+				used[pos] = true
+				try(i + 1, sum + math.log(odds), i == 1 and pos or first)
+				used[pos] = false
+			end
+		end
+	end
+	try(1, 0, 0)
+	obs.seat_key, obs.seat = key, mine
+	return mine
+end
+
 local hide = { set = {} }
 do
 	if db.ranked_builder_hide == nil then db.ranked_builder_hide = {} end
@@ -2693,7 +2741,7 @@ local function snapshot(rank)
 	local minute = time // 60
 	obs.units = {}
 	local my_id, players, ally, foe = Player.GetPlayerID(me), {}, 2, 6
-	local flags, owned, mine, golds, sign = 0, {}, 0, {}, {}
+	local owned, mine, golds, sign = {}, 0, {}, {}
 	for _, player in ipairs(Players.GetAll()) do
 		local side, id = Entity.GetTeamNum(player), Player.GetPlayerID(player)
 		local at = nil
@@ -2721,7 +2769,8 @@ local function snapshot(rank)
 					if at == 1 then owned = have end
 					row.sees = (have.dust or have.gem or have.ward_sentry or have.ward_dispenser) ~= nil
 				end
-				if at == 1 then flags, mine = data.lane_selection_flags or 0, hero end
+				row.flags = data.lane_selection_flags or 0
+				if at == 1 then mine = hero end
 			else
 				row.observed, row.shown = sighted(id, unit)
 				state.seen[id] = row.shown
@@ -2752,9 +2801,8 @@ local function snapshot(rank)
 		end
 		farm = ties == 1 and place or 0
 	end
-	if not forced then role = K.LANE[flags] or 0 end
+	if not forced then role = net.seat(players, golds, time) end
 	local live = remote.live(rank)
-	if role == 0 or not forced and farm > 0 and not live then role = farm end
 	for _, id in ipairs(players[1].items) do
 		if not obs.bought[id] then
 			obs.bought[id] = true
@@ -2870,6 +2918,14 @@ end
 local function tick()
 	if not Engine.IsInGame() then
 		if state.view or state.job or state.wait then reset() end
+		return
+	end
+	if K.EVENT[net.mode()] then
+		if state.problem ~= "rb_event" then
+			reset()
+			state.problem = "rb_event"
+			note("panel", "event mode, advice off")
+		end
 		return
 	end
 	local me = Players.GetLocal()
@@ -4911,6 +4967,8 @@ end
 		return book
 	end
 
+	net.book = draft.load
+
 	function draft.phase()
 		local at = GameRules.GetGameState()
 		if at == Enum.GameState.DOTA_GAMERULES_STATE_HERO_SELECTION or at == Enum.GameState.DOTA_GAMERULES_STATE_STRATEGY_TIME then return true end
@@ -5134,7 +5192,7 @@ end
 	end
 
 	function draft.read(rank)
-		draft.on = ui.draft:Get() and draft.phase()
+		draft.on = ui.draft:Get() and not K.EVENT[net.mode()] and draft.phase()
 		if not draft.on then
 			draft.view, draft.sign = nil, nil
 			if next(draft.banned) then draft.banned = {} end
@@ -5936,7 +5994,7 @@ end
 		y = shop.section("rb_swap", view.swap, y, bw, "swap")
 		y = hud.draw_skill(list, y, bw)
 		y = hud.draw_rest(list, y, bw)
-		local trouble = remote.problem and remote.status()
+		local trouble = (remote.problem or net.mode() == K.TURBO) and remote.status()
 		if not trouble then return y end
 		text(fonts.w500, 9, fit(fonts.w500, 9, trouble, bw - 16), 8, y, C.DIM)
 		return y + 16
